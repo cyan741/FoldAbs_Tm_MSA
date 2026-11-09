@@ -1,7 +1,7 @@
 # 远程迁移配置指南
 | 项目 | 必须准备的内容 |
 |---|---|
-| 1. 服务器与访问 | 2×A100 80GB、SSH 权限、NVIDIA 驱动、CUDA/NCCL、MPS；确认 GPU 空闲及 CPU、内存、共享内存资源 |
+| 1. 服务器与访问 | 具体型号和显存、SSH 权限、NVIDIA 驱动、CUDA/NCCL、MPS；确认 GPU 空闲及 CPU、内存、共享内存资源 |
 | 2. 项目代码 | 完整仓库 src/、scripts/、configs/、tests/ 及依赖文件；包含编码器确定性聚合修复、Torch 分类头、CUDA IPC 编码器池和梯度同步实现 |
 | 3. Python 环境 | 复用已验证组合：Python 3.11、PyTorch 2.6.0+cu126、Triton 3.2.0、Protenix 1.0.0、cuEquivariance 0.5.1；保留完整依赖版本清单 |
 | 4. 数据集 | 完整 splits/：训练/验证/测试划分、正样本黑名单、负采样候选池、分组信息和来源校验清单 |

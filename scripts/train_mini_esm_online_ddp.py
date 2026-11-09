@@ -74,10 +74,10 @@ def atomic_checkpoint(value, path):
 def record_execution_change(saved, config, allow_change):
     """Require explicit opt-in for precision/recomputation changes on resume."""
     previous = saved['run_config']
-    defaults = {'feature_handoff': 'fp16', 'activation_checkpoint': False}
-    changes = {key: {'before': previous.get(key, default), 'after': config[key]}
+    defaults = {'feature_handoff': 'fp16', 'activation_checkpoint': False, 'head_kernel': 'cuequivariance'}
+    changes = {key: {'before': previous.get(key, default), 'after': config.get(key, default)}
                for key, default in defaults.items()
-               if previous.get(key, default) != config[key]}
+               if previous.get(key, default) != config.get(key, default)}
     history = list(previous.get('execution_changes', []))
     if changes:
         if not allow_change:
@@ -164,6 +164,43 @@ class OnlineFeatures:
             )
         self.runner.model.eval().requires_grad_(False)
         _install_empty_template_fast_path()
+        self.joint_cache = None
+        self.cache_stats = {'hits': 0, 'misses': 0, 'writes': 0, 'capacity_skips': 0}
+        if getattr(args, 'joint_cache_dir', None):
+            from foldabs_repro.tmp_prediction.joint_cache import JointFeatureCache, digest_file
+            import importlib.metadata
+            import protenix
+
+            configs = self.runner.configs
+            weight = Path(configs.load_checkpoint_dir) / f'{configs.model_name}.pt'
+            source_paths = [Path(__file__), ROOT / 'src/foldabs_repro/tmp_prediction/geometry.py',
+                            ROOT / 'src/foldabs_repro/tmp_prediction/encoder_numerics.py',
+                            ROOT / 'src/foldabs_repro/tmp_prediction/joint_cache.py',
+                            ROOT / 'scripts/extract_protenix_embeddings.py']
+            source_paths += sorted(Path(protenix.__file__).parent.rglob('*.py'))
+            sources = {str(i): digest_file(p) for i, p in enumerate(source_paths)}
+            spec = {'version': 1, 'model': configs.model_name, 'weight_sha256': digest_file(weight),
+                    'assets': {name: digest_file(configs.data[name]) for name in (
+                        'ccd_components_file', 'ccd_components_rdkit_mol_file',
+                        'pdb_cluster_file', 'obsolete_release_data_csv')},
+                    'esm_spec': self.spec, 'sources': sources,
+                    'torch': torch.__version__, 'cuda': torch.version.cuda,
+                    'gpu': torch.cuda.get_device_name(device),
+                    'protenix': importlib.metadata.version('protenix'),
+                    'cycles': 4, 'rng_seed': 42, 'precision': 'native_bf16_autocast',
+                    'use_d_geom': args.use_d_geom,
+                    'diffusion_steps': args.diffusion_steps if args.use_d_geom else None,
+                    'diffusion_samples': args.diffusion_samples if args.use_d_geom else None,
+                    'stable_aggregate': getattr(args, 'stable_aggregate', False),
+                    'layernorm': os.environ.get('LAYERNORM_TYPE'),
+                    'inference_configs': json.loads(json.dumps(dict(configs), default=str))}
+            # Runtime input/output paths differ across ranks, but are not model inputs.
+            for key in ('input_json_path', 'dump_dir', 'output_dir', 'load_checkpoint_dir', 'data'):
+                spec['inference_configs'].pop(key, None)
+            self.joint_cache = JointFeatureCache(args.joint_cache_dir, spec,
+                budget_gib=getattr(args, 'joint_cache_budget_gib', 500),
+                min_free_gib=getattr(args, 'joint_cache_min_free_gib', 100))
+            print(json.dumps({'event': 'joint_cache', 'directory': str(self.joint_cache.directory)}), flush=True)
 
     def stage(self, records):
         from protenix_embedding_profile import chain_key, load_chain, sequences
@@ -192,6 +229,20 @@ class OnlineFeatures:
                           "new_chains": staged, "seconds": time.monotonic() - started}), flush=True)
 
     def batches(self, frame):
+        if self.joint_cache is None:
+            yield from self._uncached_batches(frame)
+            return
+        from foldabs_repro.tmp_prediction.joint_cache import cacheable, sequence_key
+        rows = list(frame.itertuples(index=False))
+        keys = [sequence_key(row) if cacheable(row) else None for row in rows]
+        hits = [key is not None and self.joint_cache.contains(key) for key in keys]
+        missing = frame.iloc[[i for i, hit in enumerate(hits) if not hit]]
+        iterator = iter(self._uncached_batches(missing)) if len(missing) else iter(())
+        for row, key, hit in zip(rows, keys, hits):
+            yield {'sample_id': row.sample_id, 'joint_cache_key': key, 'hit': hit,
+                   'batch': None if hit else next(iterator)}
+
+    def _uncached_batches(self, frame):
         from protenix.data.inference.infer_dataloader import get_inference_dataloader
         from protenix_embedding_profile import cached_esm_dataloader, stabilize_esm_paths
         from runner.batch_inference import preprocess_input
@@ -216,6 +267,24 @@ class OnlineFeatures:
 
     @torch.no_grad()
     def infer(self, batch, expected_id):
+        key = None
+        if isinstance(batch, dict) and 'joint_cache_key' in batch:
+            if batch['sample_id'] != expected_id:
+                raise ValueError('Joint cache sample ordering mismatch')
+            key = batch['joint_cache_key']
+            if batch['hit']:
+                self.cache_stats['hits'] += 1
+                return self.joint_cache.load(key, self.device)
+            batch = batch['batch']
+            self.cache_stats['misses'] += 1
+        result = self._infer_uncached(batch, expected_id)
+        if key is not None and getattr(self.args, 'joint_cache_mode', 'read') == 'readwrite':
+            written = self.joint_cache.save(key, result)
+            self.cache_stats['writes' if written else 'capacity_skips'] += 1
+        return result
+
+    @torch.no_grad()
+    def _infer_uncached(self, batch, expected_id):
         from protenix.model.protenix import update_input_feature_dict
         from protenix.utils.torch_utils import autocasting_disable_decorator, to_device
         from runner.inference import update_inference_configs
@@ -260,7 +329,7 @@ def forward(head, features):
     else:
         raise ValueError("Online TMP features must have 4 or 7 entries")
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        return head(single.float(), pair.float(), probability.float(), asym,
+        return head(single.float(), pair.float(), None if probability is None else probability.float(), asym,
                     REQUIRED_ROLES,
                     d_geom=None if d_geom is None else d_geom.float(),
                     p_pae=None if p_pae is None else p_pae.float(),
@@ -299,7 +368,7 @@ def evaluate(head, provider, frame, args, rank, world_size, split):
     return metrics
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--splits-dir", type=Path, required=True)
     parser.add_argument("--esm-cache-dir", type=Path, required=True)
@@ -331,18 +400,27 @@ def parse_args():
                         help="Enable FoldAbS specificity features: d_geom + PAE conditioning + iPTM fusion")
     parser.add_argument("--diffusion-steps", type=int, default=20)
     parser.add_argument("--diffusion-samples", type=int, default=32)
+    parser.add_argument("--joint-cache-dir", type=Path,
+                        help="Optional lossless cache of positives and fixed evaluation features")
+    parser.add_argument("--joint-cache-mode", choices=('read', 'readwrite'), default='read')
+    parser.add_argument("--joint-cache-budget-gib", type=float, default=500)
+    parser.add_argument("--joint-cache-min-free-gib", type=float, default=100)
+    parser.add_argument("--head-kernel", choices=('torch', 'cuequivariance'), default='cuequivariance')
     parser.add_argument("--allow-execution-config-change", action="store_true",
                         help="Allow and record precision/recomputation changes when resuming")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.diffusion_steps < 1 or args.diffusion_samples < 1:
         parser.error("diffusion steps/samples must be positive")
+    if (not math.isfinite(args.joint_cache_budget_gib) or args.joint_cache_budget_gib <= 0
+            or not math.isfinite(args.joint_cache_min_free_gib) or args.joint_cache_min_free_gib < 0):
+        parser.error("Invalid joint cache capacity")
     if args.group_negatives < 1 or args.group_accumulation_steps < 1 or not math.isfinite(args.group_margin):
         parser.error("Group counts must be positive and margin finite")
     if args.loss_type == "group_rank":
         args.gradient_accumulation = args.group_accumulation_steps
     if args.loss_type == "group_rank" and 0 < args.smoke_evaluation_samples < 6:
         parser.error("group smoke evaluation needs at least six records")
-    for name in ("splits_dir", "esm_cache_dir", "local_esm_cache", "output_dir", "resume"):
+    for name in ("splits_dir", "esm_cache_dir", "local_esm_cache", "output_dir", "resume", "joint_cache_dir"):
         value = getattr(args, name)
         if value is not None:
             setattr(args, name, value.resolve())
@@ -390,7 +468,7 @@ def main():
               "epoch_checkpoint_template": "bs{batch_size}_lr_{learning_rate}sd_{seed}_ep{epoch}.pt",
               "hostname": os.uname().nodename, "visible_gpus": os.environ.get("CUDA_VISIBLE_DEVICES"),
               "input_fingerprint": fingerprint, "encoder_cycles": 4, "head_blocks": 4,
-              "head_pooling": "C", "precision": "bf16", "joint_feature_disk_cache": False,
+              "head_pooling": "C", "precision": "bf16", "joint_feature_disk_cache": bool(args.joint_cache_dir),
               "activation_checkpoint": args.activation_checkpoint, "feature_handoff": "native",
               "kernels": "cuequivariance", "ordering": "seed+epoch shuffle, masked tail",
               "triangle_attention_mask_policy": "omit_all_valid_boolean_masks",
@@ -402,11 +480,12 @@ def main():
               "confidence_executed": bool(args.use_d_geom),
               "specificity_feature_version": ("foldabs_d_geom_pae_iptm_v1" if args.use_d_geom else "trunk_p_dist_v1")}
     provider = OnlineFeatures(args, rank, device)
+    config['joint_cache_fingerprint'] = provider.joint_cache.fingerprint if provider.joint_cache else None
     dist.init_process_group("nccl", timeout=timedelta(minutes=30), device_id=device)
     try:
         head = TMPTrunkSpecificityHead(c_s=384, c_z=128, c_dist=64, pairformer_blocks=4,
-            pooling_mode="C", hidden_dim=512, dropout=0.1, triangle_multiplicative="cuequivariance",
-            triangle_attention="cuequivariance", activation_checkpoint=args.activation_checkpoint,
+            pooling_mode="C", hidden_dim=512, dropout=0.1, triangle_multiplicative=args.head_kernel,
+            triangle_attention=args.head_kernel, activation_checkpoint=args.activation_checkpoint,
             use_d_geom=args.use_d_geom).to(device)
         ddp = DistributedDataParallel(head, device_ids=[local_rank], broadcast_buffers=False)
         optimizer = torch.optim.AdamW(head.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)

@@ -136,15 +136,16 @@ def train(args):
               'iptm_embedding_dim': 32 if args.use_d_geom else None,
               'confidence_executed': bool(args.use_d_geom),
               'specificity_feature_version': ('foldabs_d_geom_pae_iptm_v1' if args.use_d_geom else 'trunk_p_dist_v1'),
-              'joint_feature_disk_cache': False, 'feature_handoff': 'native',
+              'joint_feature_disk_cache': bool(args.joint_cache_dir), 'feature_handoff': 'native',
               'ordering': 'seed+epoch groups; drop shared DDP tail',
               'hostname': os.uname().nodename, 'visible_gpus': os.environ.get('CUDA_VISIBLE_DEVICES')}
     provider = OnlineFeatures(args, rank, device)
+    config['joint_cache_fingerprint'] = provider.joint_cache.fingerprint if provider.joint_cache else None
     dist.init_process_group('nccl', timeout=timedelta(minutes=30), device_id=device)
     try:
         head = TMPTrunkSpecificityHead(c_s=384, c_z=128, c_dist=64, pairformer_blocks=4,
-            pooling_mode='C', hidden_dim=512, dropout=0.1, triangle_multiplicative='cuequivariance',
-            triangle_attention='cuequivariance', activation_checkpoint=args.activation_checkpoint,
+            pooling_mode='C', hidden_dim=512, dropout=0.1, triangle_multiplicative=args.head_kernel,
+            triangle_attention=args.head_kernel, activation_checkpoint=args.activation_checkpoint,
             use_d_geom=args.use_d_geom).to(device)
         ddp = DistributedDataParallel(GroupForward(head, forward), device_ids=[local_rank], broadcast_buffers=False)
         optimizer = torch.optim.AdamW(head.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
